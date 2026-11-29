@@ -23,6 +23,7 @@ extern "C" {
 volatile uint32_t armcpu_registered = 0;
 volatile uint32_t armcpu_gic_ready = 0;
 volatile uint64_t armcpu_timer_interrupts = 0;
+volatile uint32_t armcpu_timer_intid = 27;   // boot-arg armcpu-timer-intid: PPI that carries the EL1 virtual timer
 volatile uint64_t armcpu_ipi_interrupts = 0;
 volatile uint64_t armcpu_ipi_sent = 0;       // SGIs the kernel asked ArmCpu::signalCPU to send
 volatile uint64_t armcpu_ipi_selftest_sent = 0;
@@ -31,6 +32,20 @@ volatile uint64_t armcpu_ipi_selftest_sent = 0;
 // GICv2: 0 IGROUPR0, 1 ISENABLER0, 2 GICD_CTLR, 3 GICD_TYPER, 4 ICFGR0, 5 GICC_PMR, 6 GICC_CTLR, 7 GICC_IIDR.
 volatile uint32_t armcpu_gic_boot[8];
 volatile uint32_t armcpu_core_timer[8], armcpu_core_sgi[8];   // per logical core: architectural timer interrupts and SGI 0 taken
+volatile uint32_t armcpu_core_mhz[8];   // S5z34: per logical core effective clock from PMCCNTR_EL0 vs CNTVCT_EL0
+// S5z36: post-write clock. gta4l_cpufreq_init() sets armcpu_clock_rearm after
+// it programs the qcom,cpufreq-hw performance state; the first architectural
+// timer interrupt each core takes afterwards records its effective clock in
+// armcpu_core_mhz2, so the A73 cluster is measured while it runs the
+// requested row rather than at initCPU (before the write).
+volatile uint32_t armcpu_clock_rearm = 0;
+volatile uint32_t armcpu_clock_rearm_mask = 0;   // bit per core that already sampled
+volatile uint32_t armcpu_core_mhz2[8];
+// Live boot-CPU redistributor masks, captured on demand for the panic summary.
+volatile uint32_t armcpu_gic_sample_enable = 0, armcpu_gic_sample_pending = 0, armcpu_gic_sample_active = 0;
+volatile uint32_t armcpu_spi_ipi_base = 1008; // boot-arg armcpu-spi-ipi-base: base INTID for software-pended SPI IPIs (default 1008)
+volatile uint32_t armcpu_sgi_probe_g1 = 0;    // boot-CPU NS Group-1 SGI 0 self-probe result (1 = SGI 0 arrived)
+static uintptr_t gBootSgiFrame = 0;         // boot CPU's GICv3 redistributor SGI frame, for the live GIC sample
 static bool gSpiIpi = false;                // boot-arg armcpu-spi-ipi=1: IPIs are software-pended SPIs 1008+core routed to that core (ICC_SGI1R_EL1 generates nothing on this board)
 static bool gSelfIpi = false;               // boot-arg armcpu-self-ipi=1: every core sends itself SGI 0 from initCPU
 volatile uint32_t armcpu_irq_phase = 0,armcpu_irq_id = 1023;
@@ -88,10 +103,13 @@ public:
 
 OSDefineMetaClassAndStructors (ArmCpu, IOCPU)
 
-// Redistributor ISENABLER0: SGIs 0..15 (only SGI 0 is used by the kernel; the others let the self-SGI probe tell which INTIDs the GIC accepts) and PPI 27.
-static const uint32_t kSgiPpiEnable = 0xffffU | (1U << 27);
+// Redistributor ISENABLER0: SGIs 0..15 (only SGI 0 is used by the kernel; the others let the self-SGI probe tell which INTIDs the GIC accepts) and the selected timer PPI.
+static uint32_t sgiPpiEnable (void)
+{
+  return 0xffffU | (1U << (armcpu_timer_intid & 31U));
+}
 
-static const uint32_t kIpiSpiBase = 1008;   // INTIDs 1008..1015 stand for 'IPI to logical core 0..7'
+static volatile uint32_t gSpiIpiLock = 0;
 
 static uint32_t read32 (uintptr_t base, unsigned offset)
 {
@@ -106,7 +124,8 @@ static void write32 (uintptr_t base, unsigned offset, uint32_t value)
 // Distributor side of the software IPI of logical core `core`: group 1, edge-triggered, priority 0x80, routed to affinity `aff`, enabled.
 static void spiIpiConfigure (uintptr_t dist, uint32_t core, uint64_t aff)
 {
-  const uint32_t id = kIpiSpiBase + core;
+  const uint32_t id = armcpu_spi_ipi_base + core;
+  while (__atomic_exchange_n (&gSpiIpiLock, 1U, __ATOMIC_ACQUIRE) != 0) {}
   write32 (dist, 0x80 + (id / 32) * 4, read32 (dist, 0x80 + (id / 32) * 4) | (1U << (id % 32)));
   write32 (dist, 0xc00 + (id / 16) * 4, read32 (dist, 0xc00 + (id / 16) * 4) | (2U << ((id % 16) * 2)));
   write32 (dist, 0x400 + (id / 4) * 4, 0x80808080);
@@ -114,20 +133,47 @@ static void spiIpiConfigure (uintptr_t dist, uint32_t core, uint64_t aff)
   __asm__ volatile ("dsb sy" ::: "memory");
   write32 (dist, 0x100 + (id / 32) * 4, 1U << (id % 32));
   __asm__ volatile ("dsb sy" ::: "memory");
+  __atomic_store_n (&gSpiIpiLock, 0U, __ATOMIC_RELEASE);
 }
 
 static void spiIpiSend (uintptr_t dist, uint32_t core)
 {
-  const uint32_t id = kIpiSpiBase + core;
+  const uint32_t id = armcpu_spi_ipi_base + core;
   __asm__ volatile ("dsb ishst" ::: "memory");
   write32 (dist, 0x200 + (id / 32) * 4, 1U << (id % 32));
   __asm__ volatile ("dsb sy" ::: "memory");
 }
 
+// NS Group-1-only boot-CPU SGI 0 self-probe (no Group-0 / EL3 register access).
+static uint32_t probeBootSgi1 (void)
+{
+  uint64_t mpidr, daif, v;
+  __asm__ volatile ("mrs %0, mpidr_el1" : "=r" (mpidr));
+  if ((mpidr & 0xff) >= 16) { return 0; }
+  __asm__ volatile ("mrs %0, daif\n\tmsr daifset, #2\n\tisb" : "=r" (daif) :: "memory");
+  const uint64_t sgi = ((mpidr & 0xff00000000ULL) << 16) | ((mpidr & 0xff0000) << 16) |
+                       ((mpidr & 0xff00) << 8) | (1ULL << (mpidr & 0xff));
+  __asm__ volatile ("dsb ishst\n\tmsr icc_sgi1r_el1, %0\n\tisb" :: "r" (sgi) : "memory");
+  uint64_t h = 1023;
+  for (unsigned polls = 0; polls < 400; polls++) {
+    __asm__ volatile ("mrs %0, icc_hppir1_el1" : "=r" (h));
+    if ((h & 0xffffff) == 0) { break; }
+    __asm__ volatile ("isb" ::: "memory");
+  }
+  uint32_t hit = 0;
+  if ((h & 0xffffff) == 0) {
+    hit = 1;
+    __asm__ volatile ("mrs %0, icc_iar1_el1" : "=r" (v));
+    __asm__ volatile ("msr icc_eoir1_el1, %0\n\tisb" :: "r" (v) : "memory");
+  }
+  __asm__ volatile ("msr daif, %0\n\tisb" :: "r" (daif) : "memory");
+  return hit;
+}
+
 static uint64_t counter (void)
 {
   uint64_t value;
-  __asm__ volatile ("isb; mrs %0, cntvct_el0" : "=r" (value));
+  __asm__ volatile ("isb\n\tmrs %0, cntvct_el0" : "=r" (value));
   return value;
 }
 
@@ -388,7 +434,7 @@ bool ArmCpu::wakeRedistributor (bool local)
   for (unsigned offset = 0x400; offset < 0x420; offset += 4) {
     write32 (sgi, offset, 0x80808080);
   }
-  if (!local) { write32 (sgi, 0x100, kSgiPpiEnable); }
+  if (!local) { write32 (sgi, 0x100, sgiPpiEnable ()); }
   __asm__ volatile ("dsb sy" ::: "memory");
   return waitClear (redist, 0, 8);
 }
@@ -415,15 +461,16 @@ void ArmCpu::enableGic (void)
     write32 (gCpu, 0x04, 0xff);
     write32 (gCpu, 0x08, 0x7);
     write32 (gCpu, 0x00, 0x1);
-    // PPI 27 (virtual timer): level-sensitive, priority 0x80. Leave the group
-    // as the firmware configured it, as Mu's GICv2 driver does.
-    *reinterpret_cast<volatile uint8_t *> (dist + 0x400 + 27) = 0x80;
-    const unsigned cfg = 0xc00 + (27 / 16) * 4, shift = (27 % 16) * 2;
+    // Selected timer PPI (default 27): level-sensitive, priority 0x80. Leave
+    // the group as the firmware configured it, as Mu's GICv2 driver does.
+    const uint32_t timer = armcpu_timer_intid & 31U;
+    *reinterpret_cast<volatile uint8_t *> (dist + 0x400 + timer) = 0x80;
+    const unsigned cfg = 0xc00 + (timer / 16) * 4, shift = (timer % 16) * 2;
     write32 (dist, cfg, read32 (dist, cfg) & ~(3U << shift));
-    const uint32_t enable = (1U << 27) | 1U;   // PPI 27 and SGI 0
+    const uint32_t enable = (1U << timer) | 1U;   // timer PPI and SGI 0
     write32 (dist, 0x100, read32 (dist, 0x100) | enable);
     write32 (dist, 0, 1U);
-    __asm__ volatile ("dsb sy; isb" ::: "memory");
+    __asm__ volatile ("dsb sy\n\tisb" ::: "memory");
     if (!secondary) {
       armcpu_gic_boot[0] = read32 (dist, 0x80);
       armcpu_gic_boot[1] = read32 (dist, 0x100);
@@ -440,7 +487,7 @@ void ArmCpu::enableGic (void)
   uint64_t value;
   __asm__ volatile ("mrs %0, icc_sre_el1" : "=r" (value));
   value |= 1;
-  __asm__ volatile ("msr icc_sre_el1, %0; isb" :: "r" (value) : "memory");
+  __asm__ volatile ("msr icc_sre_el1, %0\n\tisb" :: "r" (value) : "memory");
   __asm__ volatile ("mrs %0, icc_sre_el1" : "=r" (value));
   if ((value & 1) == 0) { panic ("ArmCpu: GICv3 system register interface unavailable"); }
   __asm__ volatile ("mrs %0, icc_ctlr_el1" : "=r" (value));
@@ -450,13 +497,13 @@ void ArmCpu::enableGic (void)
   __asm__ volatile ("msr icc_pmr_el1, %0" :: "r" (value) : "memory");
   value = 0;
   __asm__ volatile ("msr icc_bpr1_el1, %0" :: "r" (value) : "memory");
-  if (!secondary) { gBootAffinity = affinity & 0xff00ffffffULL; }
+  if (!secondary) { gBootAffinity = affinity & 0xff00ffffffULL; gBootSgiFrame = redist + 0x10000; }
   if (!secondary || !gRemoteGic) {
-    write32 (redist + 0x10000, 0x100, kSgiPpiEnable);
+    write32 (redist + 0x10000, 0x100, sgiPpiEnable ());
     write32 (dist, 0, read32 (dist, 0) | 0x12U);
   }
   value = 1;
-  __asm__ volatile ("msr icc_igrpen1_el1, %0; dsb sy; isb" :: "r" (value) : "memory");
+  __asm__ volatile ("msr icc_igrpen1_el1, %0\n\tdsb sy\n\tisb" :: "r" (value) : "memory");
   if (!secondary) {
     uint64_t pmr, ig, sre;
     __asm__ volatile ("mrs %0, icc_pmr_el1" : "=r" (pmr));
@@ -474,6 +521,18 @@ void ArmCpu::enableGic (void)
   armcpu_gic_ready = 1;
 }
 
+// On-demand live read of the boot CPU's GICv3 SGI frame for the panic summary.
+// Safe to call from any context; a GICv2 board leaves the sample at zero.
+extern "C" void
+armcpu_gic_sample (void)
+{
+  if (gBootSgiFrame != 0) {
+    armcpu_gic_sample_enable = read32 (gBootSgiFrame, 0x100);
+    armcpu_gic_sample_pending = read32 (gBootSgiFrame, 0x200);
+    armcpu_gic_sample_active = read32 (gBootSgiFrame, 0x300);
+  }
+}
+
 
 bool ArmCpu::start (IOService *provider)
 {
@@ -486,6 +545,14 @@ bool ArmCpu::start (IOService *provider)
   unsigned spiIpi = 0;
   PE_parse_boot_argn ("armcpu-spi-ipi", &spiIpi, sizeof (spiIpi));
   gSpiIpi = spiIpi == 1;
+  unsigned spiIpiBase = 0;
+  PE_parse_boot_argn ("armcpu-spi-ipi-base", &spiIpiBase, sizeof (spiIpiBase));
+  if ((spiIpiBase >= 32U) && (spiIpiBase <= 1012U)) { armcpu_spi_ipi_base = spiIpiBase; }
+  // The EL1 virtual timer PPI differs by SoC (Apple 27, SM6115 DT PPI 3 = 19).
+  // Keep 27 unless a valid PPI (16..31) is supplied.
+  unsigned timerIntid = 0;
+  PE_parse_boot_argn ("armcpu-timer-intid", &timerIntid, sizeof (timerIntid));
+  if ((timerIntid >= 16U) && (timerIntid <= 31U)) { armcpu_timer_intid = timerIntid; }
   unsigned diagnostic = 0;
   PE_parse_boot_argn("armcpu-diagnostics", &diagnostic, sizeof(diagnostic));
   diagnosePower=diagnostic==1;
@@ -542,6 +609,7 @@ bool ArmCpu::start (IOService *provider)
     panic ("ArmCpu: CPU IRQ action registration failed");
   }
   gController = controller;
+  (void)gController;   // keep the nub referenced; the CPU interrupt controller owns the dispatch
   initCPU (true);
   registerService ();
   __atomic_store_n (&gBootRegistered, 1U, __ATOMIC_RELEASE);
@@ -630,8 +698,55 @@ void ArmCpu::startSecondary (void)
   thread_deallocate (thread);
 }
 
+// S5z34: effective per-core clock. PMCCNTR_EL0 counts core cycles while
+// CNTVCT_EL0 counts the 19.2 MHz timebase, so one ~1 ms window gives the
+// frequency the boot environment actually left the core at. Opt-in with
+// armcpu-clock-probe=1; a core that cannot enable the cycle counter records 0.
+// Reading PMCCNTR_EL0 with the counter disabled returns zero on ARMv8, so this
+// cannot fault for a counter that firmware locked.
+static void measureCoreClockInto (uint32_t core, volatile uint32_t *dst)
+{
+  uint64_t pmcr = 0, start = 0, end = 0, t0 = 0, t1 = 0;
+  uint32_t mhz = 0;
+  __asm__ volatile ("isb\n\tmrs %0, pmcr_el0" : "=r" (pmcr));
+  if (((pmcr >> 11) & 31U) == 0) { dst[core & 7] = 0; return; }
+  __asm__ volatile ("msr pmcr_el0, %0\n\tisb" :: "r" (pmcr | 3U) : "memory");
+  __asm__ volatile ("msr pmcntenset_el0, %0\n\tisb" :: "r" ((uint64_t)(1ULL << 31)) : "memory");
+  __asm__ volatile ("isb\n\tmrs %0, cntvct_el0" : "=r" (t0));
+  __asm__ volatile ("isb\n\tmrs %0, pmccntr_el0" : "=r" (start));
+  do { __asm__ volatile ("isb\n\tmrs %0, cntvct_el0" : "=r" (t1)); } while ((t1 - t0) < 19200ULL);
+  __asm__ volatile ("isb\n\tmrs %0, pmccntr_el0" : "=r" (end));
+  __asm__ volatile ("msr pmcntenclr_el0, %0\n\tisb" :: "r" ((uint64_t)(1ULL << 31)) : "memory");
+  if ((end > start) && (t1 > t0)) {
+    mhz = static_cast<uint32_t> (((end - start) * 192ULL) / ((t1 - t0) * 10ULL));
+  }
+  dst[core & 7] = mhz;
+}
+
+static void measureCoreClock (uint32_t core)
+{
+  measureCoreClockInto (core, armcpu_core_mhz);
+}
+
+static bool gClockProbe = false;
+
+// S5z36: one post-write sample per core. Called from the timer branch of the
+// interrupt handler after gta4l_cpufreq_init() has written the performance
+// state; the mask makes it a no-op on every later tick and on cores that
+// already sampled.
+static void measureCoreClockAfterWrite (uint32_t core)
+{
+  uint32_t bit = 1U << (core & 7U);
+  if ((__atomic_load_n (&armcpu_clock_rearm_mask, __ATOMIC_RELAXED) & bit) != 0) { return; }
+  measureCoreClockInto (core, armcpu_core_mhz2);
+  __atomic_fetch_or (&armcpu_clock_rearm_mask, bit, __ATOMIC_RELAXED);
+}
+
 void ArmCpu::initCPU (bool boot)
 {
+  unsigned clockProbe = 0;
+  PE_parse_boot_argn ("armcpu-clock-probe", &clockProbe, sizeof (clockProbe));
+  if (clockProbe != 0) { gClockProbe = true; measureCoreClock (logicalId); }
   if (secondary) {
     if (!boot) { panic ("ArmCpu: secondary resume is unsupported"); }
     armcpu_smp_step[logicalId] = 5;
@@ -650,7 +765,7 @@ void ArmCpu::initCPU (bool boot)
     enableCPUTimeBase (true);
     setCPUState (kIOCPUStateRunning);
     armcpu_smp_step[logicalId] = 7;
-    armcpu_smp_running = armcpu_smp_running + 1;
+    __atomic_fetch_add (&armcpu_smp_running, 1, __ATOMIC_RELAXED);
     // XNU clears SIGPdisabled for a core the first time that core takes an IPI, and cpu_signal() silently skips a core until then; Apple's
     // CPU driver provokes it with a self-IPI from initCPU (osfmk/kern/machine.c, processor_up).
     if (gSelfIpi) { signalCPU (this); }
@@ -664,7 +779,18 @@ void ArmCpu::initCPU (bool boot)
     return;
   }
   enableGic ();
-  if (gSpiIpi && !gGicV2) { spiIpiConfigure (gDist, logicalId, affinity); }
+  if (!gGicV2) {
+    armcpu_sgi_probe_g1 = probeBootSgi1 ();
+    if (gSpiIpi) {
+      unsigned gicIntids = ((read32 (dist, 4) & 31) + 1) * 32;
+      if (gicIntids > 1020) { gicIntids = 1020; }
+      if (armcpu_spi_ipi_base + 8 > gicIntids) {
+        if (gicIntids < 40) { panic ("ArmCpu: GIC has too few SPIs for SPI-IPI"); }
+        armcpu_spi_ipi_base = gicIntids - 8;
+      }
+      spiIpiConfigure (gDist, logicalId, affinity);
+    }
+  }
   enableCPUTimeBase (true);
   setCPUState (kIOCPUStateRunning);
   if (gSelfIpi) { signalCPU (this); }
@@ -692,20 +818,24 @@ void ArmCpu::interrupt (void)
     armcpu_irq_id = intid;
     if (intid >= 1020) { armcpu_irq_phase=0;break; }
     if(diagnosePower && ++drained>128)panic("ArmCpu: IRQ drain exceeds 128 id=%llx timer=%llu IPI=%llu",id,armcpu_timer_interrupts,armcpu_ipi_interrupts);
-    if (intid == 27) {
-      armcpu_timer_interrupts = armcpu_timer_interrupts + 1;
+    if (intid == armcpu_timer_intid) {
+      __atomic_fetch_add (&armcpu_timer_interrupts, 1, __ATOMIC_RELAXED);
       armcpu_core_timer[logicalId & 7] = armcpu_core_timer[logicalId & 7] + 1;
+      if (gClockProbe &&
+          (__atomic_load_n (&armcpu_clock_rearm, __ATOMIC_RELAXED) != 0)) {
+        measureCoreClockAfterWrite (logicalId);
+      }
       armcpu_irq_phase=2;
       rtclock_intr (0);
       armcpu_irq_phase=3;
     } else if (intid == 0) {
-      armcpu_ipi_interrupts = armcpu_ipi_interrupts + 1;
+      __atomic_fetch_add (&armcpu_ipi_interrupts, 1, __ATOMIC_RELAXED);
       armcpu_core_sgi[logicalId & 7] = armcpu_core_sgi[logicalId & 7] + 1;
       armcpu_irq_phase=4;
       if (ipi_handler != nullptr) { ipi_handler (); }
       armcpu_irq_phase=5;
-    } else if (gSpiIpi && !gGicV2 && intid >= kIpiSpiBase && intid < kIpiSpiBase + 8) {
-      armcpu_ipi_interrupts = armcpu_ipi_interrupts + 1;
+    } else if (gSpiIpi && !gGicV2 && intid >= armcpu_spi_ipi_base && intid < armcpu_spi_ipi_base + 8) {
+      __atomic_fetch_add (&armcpu_ipi_interrupts, 1, __ATOMIC_RELAXED);
       armcpu_core_sgi[logicalId & 7] = armcpu_core_sgi[logicalId & 7] + 1;
       armcpu_irq_phase = 4;
       if (ipi_handler != nullptr) { ipi_handler (); }
@@ -721,7 +851,7 @@ void ArmCpu::interrupt (void)
         spi->count = spi->count + 1;
         spi->handler (spi->context);
       } else if (intid >= 32 && gDist != 0) {
-        armcpu_spi_unhandled = armcpu_spi_unhandled + 1;
+        __atomic_fetch_add (&armcpu_spi_unhandled, 1, __ATOMIC_RELAXED);
         armcpu_spi_unhandled_id = intid;
         write32 (gDist, 0x180 + (intid / 32) * 4, 1U << (intid % 32));
       } else {
@@ -732,7 +862,7 @@ void ArmCpu::interrupt (void)
     if (gGicV2) {
       write32 (gCpu, 0x10, static_cast<uint32_t> (id));
     } else {
-      __asm__ volatile ("msr icc_eoir1_el1, %0; isb" :: "r" (id) : "memory");
+      __asm__ volatile ("msr icc_eoir1_el1, %0\n\tisb" :: "r" (id) : "memory");
     }
   }
 }
@@ -744,7 +874,7 @@ void ArmCpu::signalCPU (IOCPU *target)
     panic ("ArmCpu: unsupported CPU signal target");
   }
   uint64_t aff = peer->signalTarget ();
-  armcpu_ipi_sent = armcpu_ipi_sent + 1;
+  __atomic_fetch_add (&armcpu_ipi_sent, 1, __ATOMIC_RELAXED);
   if (gGicV2) {
     // Only the boot CPU is enabled on the GICv2 path. GICD_ITARGETSR0 gives
     // its CPU-interface mask; the SGIR target-list field starts at bit 16.
@@ -761,7 +891,7 @@ void ArmCpu::signalCPU (IOCPU *target)
   uint64_t sgi = ((aff & 0xff00000000ULL) << 16) | ((aff & 0xff0000) << 16) |
                  ((aff & 0xff00) << 8) | (1ULL << (aff & 0xff));
   if (gSpiIpi) { spiIpiSend (gDist, peer->logicalId & 7); return; }
-  __asm__ volatile ("dsb ishst; msr icc_sgi1r_el1, %0; isb" :: "r" (sgi) : "memory");
+  __asm__ volatile ("dsb ishst\n\tmsr icc_sgi1r_el1, %0\n\tisb" :: "r" (sgi) : "memory");
 }
 
 // Diagnostic: sends SGI 0 to the core whose MPIDR affinity is aff (the DT "reg" value, e.g. 0x100 for core 1) exactly as signalCPU
@@ -827,7 +957,7 @@ extern "C" void armcpu_sgi_selfprobe (uint64_t *out)
   __asm__ volatile ("mrs %0, daif" : "=r" (daif));
   for (unsigned i = 0; i < 10; i++) { out[i] = 0; }
   out[0] = mpidr;
-  __asm__ volatile ("msr daifset, #2; isb" ::: "memory");
+  __asm__ volatile ("msr daifset, #2\n\tisb" ::: "memory");
   if (gGicV2) {
     if (gCpu != 0) {
       out[3] = read32 (gCpu, 0x04);
@@ -835,7 +965,7 @@ extern "C" void armcpu_sgi_selfprobe (uint64_t *out)
       out[6] = read32 (gCpu, 0xfc);
       out[7] = read32 (gCpu, 0x14);
     }
-    __asm__ volatile ("msr daif, %0; isb" :: "r" (daif) : "memory");
+    __asm__ volatile ("msr daif, %0\n\tisb" :: "r" (daif) : "memory");
     return;
   }
   __asm__ volatile ("mrs %0, icc_pmr_el1" : "=r" (v)); out[3] = v;
@@ -848,8 +978,8 @@ extern "C" void armcpu_sgi_selfprobe (uint64_t *out)
     for (uint64_t intid = 0; intid < 16; intid++) {
       const uint64_t sgi = base | (intid << 24);
       uint64_t h = 1023, ta, tb;
-      __asm__ volatile ("dsb ishst; isb; mrs %0, cntvct_el0; isb" : "=r" (ta) :: "memory");
-      __asm__ volatile ("msr icc_sgi1r_el1, %0; isb; mrs %1, cntvct_el0" : "=r" (tb) : "r" (sgi) : "memory");
+      __asm__ volatile ("dsb ishst\n\tisb\n\tmrs %0, cntvct_el0\n\tisb" : "=r" (ta) :: "memory");
+      __asm__ volatile ("msr icc_sgi1r_el1, %0\n\tisb\n\tmrs %1, cntvct_el0" : "=r" (tb) : "r" (sgi) : "memory");
       if (intid == 0) { out[8] = tb - ta; }
       for (unsigned polls = 0; polls < 400; polls++) {
         __asm__ volatile ("mrs %0, icc_hppir1_el1" : "=r" (h));
@@ -859,10 +989,10 @@ extern "C" void armcpu_sgi_selfprobe (uint64_t *out)
       if ((h & 0xffffff) == intid) {
         out[1] |= 1ULL << intid;
         __asm__ volatile ("mrs %0, icc_iar1_el1" : "=r" (v));
-        __asm__ volatile ("msr icc_eoir1_el1, %0; isb" :: "r" (v) : "memory");
+        __asm__ volatile ("msr icc_eoir1_el1, %0\n\tisb" :: "r" (v) : "memory");
         continue;
       }
-      __asm__ volatile ("dsb ishst; msr icc_sgi0r_el1, %0; isb" :: "r" (sgi) : "memory");
+      __asm__ volatile ("dsb ishst\n\tmsr icc_sgi0r_el1, %0\n\tisb" :: "r" (sgi) : "memory");
       for (unsigned polls = 0; polls < 400; polls++) {
         __asm__ volatile ("mrs %0, icc_hppir0_el1" : "=r" (h));
         if ((h & 0xffffff) == intid) { break; }
@@ -871,16 +1001,16 @@ extern "C" void armcpu_sgi_selfprobe (uint64_t *out)
       if ((h & 0xffffff) == intid) {
         out[2] |= 1ULL << intid;
         __asm__ volatile ("mrs %0, icc_iar0_el1" : "=r" (v));
-        __asm__ volatile ("msr icc_eoir0_el1, %0; isb" :: "r" (v) : "memory");
+        __asm__ volatile ("msr icc_eoir0_el1, %0\n\tisb" :: "r" (v) : "memory");
       }
     }
   }
   {
     uint64_t ta, tb;
-    __asm__ volatile ("isb; mrs %0, cntvct_el0; isb; mrs %2, icc_pmr_el1; isb; mrs %1, cntvct_el0" : "=r" (ta), "=r" (tb), "=r" (v) :: "memory");
+    __asm__ volatile ("isb\n\tmrs %0, cntvct_el0\n\tisb\n\tmrs %2, icc_pmr_el1\n\tisb\n\tmrs %1, cntvct_el0" : "=r" (ta), "=r" (tb), "=r" (v) :: "memory");
     out[9] = tb - ta;
   }
-  __asm__ volatile ("msr daif, %0; isb" :: "r" (daif) : "memory");
+  __asm__ volatile ("msr daif, %0\n\tisb" :: "r" (daif) : "memory");
 }
 
 extern "C" void armcpu_ipi_selftest (uint64_t aff)
@@ -897,13 +1027,13 @@ extern "C" void armcpu_ipi_selftest (uint64_t aff)
   }
   uint64_t sgi = ((aff & 0xff00000000ULL) << 16) | ((aff & 0xff0000) << 16) | ((aff & 0xff00) << 8) | (1ULL << (aff & 0xff));
   if (gSpiIpi) { spiIpiSend (gDist, static_cast<uint32_t> ((aff >> 8) & 7)); return; }
-  __asm__ volatile ("dsb ishst; msr icc_sgi1r_el1, %0; isb" :: "r" (sgi) : "memory");
+  __asm__ volatile ("dsb ishst\n\tmsr icc_sgi1r_el1, %0\n\tisb" :: "r" (sgi) : "memory");
 }
 
 void ArmCpu::enableCPUTimeBase (bool enabled)
 {
   uint64_t value = enabled ? 1 : 2;
-  __asm__ volatile ("msr cntv_ctl_el0, %0; isb" :: "r" (value) : "memory");
+  __asm__ volatile ("msr cntv_ctl_el0, %0\n\tisb" :: "r" (value) : "memory");
 }
 
 void ArmCpu::quiesceCPU (void)
@@ -919,7 +1049,7 @@ void ArmCpu::quiesceCPU (void)
     return;
   }
   uint64_t value = 0;
-  __asm__ volatile ("msr icc_igrpen1_el1, %0; dsb sy; isb" :: "r" (value) : "memory");
+  __asm__ volatile ("msr icc_igrpen1_el1, %0\n\tdsb sy\n\tisb" :: "r" (value) : "memory");
 }
 
 void ArmCpu::haltCPU (void)
@@ -941,7 +1071,7 @@ static void cleanToMemory (const void *start, size_t length)
   uintptr_t line = static_cast<uintptr_t> (4) << ((ctr >> 16) & 15);
   uintptr_t address = reinterpret_cast<uintptr_t> (start) & ~(line - 1), end = reinterpret_cast<uintptr_t> (start) + length;
   for (; address < end; address += line) { __asm__ volatile ("dc civac, %0" :: "r" (address) : "memory"); }
-  __asm__ volatile ("dsb sy; isb" ::: "memory");
+  __asm__ volatile ("dsb sy\n\tisb" ::: "memory");
 }
 
 kern_return_t ArmCpu::startCPU (vm_offset_t, vm_offset_t)
