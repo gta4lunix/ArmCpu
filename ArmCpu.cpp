@@ -778,6 +778,14 @@ void ArmCpu::initCPU (bool boot)
     setCPUState (kIOCPUStateRunning);
     return;
   }
+  // The 18.7.12 kernel starts the boot processor (cpu_start -> cpu_machine_init -> initCPU) before
+  // ArmCpu::start() creates its IOCPUInterruptController. enableGic() enables the timer PPI, and
+  // sleh_irq panics on a null cpu_data interrupt_handler, so install the dispatch handler directly
+  // for that window; start() replaces it with the controller handler when it runs.
+  if (gController == nullptr) {
+    ml_install_interrupt_handler (this, static_cast<int> (logicalId), this,
+        reinterpret_cast<IOInterruptHandler> (&ArmCpu::dispatch), nullptr);
+  }
   enableGic ();
   if (!gGicV2) {
     armcpu_sgi_probe_g1 = probeBootSgi1 ();
